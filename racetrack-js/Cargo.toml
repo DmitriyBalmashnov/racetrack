@@ -1,0 +1,19 @@
+[package]
+name = "racetrack-js"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+racetrack-core = { path = "../racetrack-core" }
+serde = { version = "1.0.228", features = ["derive"] }
+rand = "0.10.2"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+serde-wasm-bindgen = "0.6"
+js-sys = "0.3"
+getrandom = { version = "0.4.3", features = ["wasm_js"] }
+console_error_panic_hook = "0.1"

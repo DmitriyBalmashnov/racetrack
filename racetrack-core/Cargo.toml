@@ -1,0 +1,15 @@
+[package]
+name = "racetrack-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+glam = { version = "0.33.2", features = ["serde"] }
+log = "0.4.33"
+rand = "0.10.2"
+serde = { version = "1.0.228", features = ["derive"] }
+stride-index = "0.2"
+tabular-rl = { path = "../tabular-rl" }
+
+[target.wasm32-unknown-unknown.dependencies]
+getrandom = { version = "0.4.3", features = ["wasm_js"] }
