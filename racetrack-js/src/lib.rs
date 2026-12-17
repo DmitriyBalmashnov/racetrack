@@ -87,6 +87,7 @@ pub struct EvalCheckpoint {
     pub iterations: usize,
     pub batch_done: usize,
     pub batch_total: usize,
+    pub chunk_steps: usize,
     pub finish_rate: f32,
     pub mean_steps: f32,
     pub rollout_finished: bool,
@@ -337,7 +338,7 @@ impl TrainerState {
         while done < config.episodes {
             let chunk = step.min(config.episodes - done);
             let rollout = Rollout::new(config.rollout_length);
-            match config.optimizer {
+            let train_steps = match config.optimizer {
                 OptimizerKind::OnPolicyFirstVisitMc => on_policy_first_visit_mc_optimizer(
                     &env,
                     config.gamma,
@@ -365,7 +366,7 @@ impl TrainerState {
                     config.soft_eps,
                     rollout,
                 ),
-            }
+            };
             done += chunk;
             self.total_episodes += chunk;
 
@@ -414,6 +415,7 @@ impl TrainerState {
                 iterations: self.total_episodes,
                 batch_done: done,
                 batch_total: config.episodes,
+                chunk_steps: train_steps + total_steps,
                 finish_rate: finished as f32 / eval_count as f32,
                 mean_steps: total_steps as f32 / eval_count as f32,
                 rollout_finished,
@@ -497,6 +499,11 @@ mod wasm_api {
             &obj,
             "batch_total",
             &JsValue::from_f64(cp.batch_total as f64),
+        );
+        set_prop(
+            &obj,
+            "chunk_steps",
+            &JsValue::from_f64(cp.chunk_steps as f64),
         );
         set_prop(
             &obj,

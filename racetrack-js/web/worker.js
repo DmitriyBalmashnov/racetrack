@@ -31,15 +31,24 @@ self.onmessage = async (event) => {
     } else if (msg.type === "train") {
       if (!trainer) await ensureInit("large");
       const startedAt = performance.now();
-      let lastTime = startedAt;
-      let lastBatchDone = 0;
+      let windowStart = startedAt;
+      let windowSteps = 0;
+      let totalSteps = 0;
+      let stepsPerSec = 0;
 
       trainer.train(msg.config, (checkpoint) => {
         const now = performance.now();
-        const dtSec = Math.max((now - lastTime) / 1000, 1e-4);
-        const epsPerSec = (checkpoint.batch_done - lastBatchDone) / dtSec;
-        lastTime = now;
-        lastBatchDone = checkpoint.batch_done;
+        windowSteps += checkpoint.chunk_steps;
+        totalSteps += checkpoint.chunk_steps;
+        const windowDt = (now - windowStart) / 1000;
+        if (windowDt >= 0.2) {
+          stepsPerSec = windowSteps / windowDt;
+          windowStart = now;
+          windowSteps = 0;
+        } else {
+          const totalDt = Math.max((now - startedAt) / 1000, 1e-4);
+          stepsPerSec = totalSteps / totalDt;
+        }
 
         const transfer = [checkpoint.steps.buffer];
         if (checkpoint.heatmap && checkpoint.heatmap.bins) {
@@ -50,7 +59,7 @@ self.onmessage = async (event) => {
           {
             type: "progress",
             checkpoint,
-            epsPerSec,
+            stepsPerSec,
           },
           transfer
         );

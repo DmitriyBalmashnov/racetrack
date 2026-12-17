@@ -616,7 +616,14 @@ function setupWorker() {
       const pct = Math.min(100, (cp.batch_done / Math.max(1, cp.batch_total)) * 100);
       progressFill.style.width = `${pct.toFixed(1)}%`;
       metricEpisodes.textContent = cp.iterations.toLocaleString();
-      metricEpsSec.textContent = `${Math.round(msg.epsPerSec).toLocaleString()} /s`;
+      const sps = msg.stepsPerSec || 0;
+      const spsText =
+        sps >= 1e6
+          ? `${(sps / 1e6).toFixed(2)}M /s`
+          : sps >= 1e3
+          ? `${(sps / 1e3).toFixed(1)}k /s`
+          : `${Math.round(sps)} /s`;
+      metricEpsSec.textContent = spsText;
       metricFinish.textContent = `${Math.round(cp.finish_rate * 100)}%`;
       metricSteps.textContent = cp.mean_steps.toFixed(1);
 

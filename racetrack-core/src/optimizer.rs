@@ -12,14 +12,16 @@ pub fn off_policy_wis_optimizer<T: Float>(
     cs: &mut RaceStateTable<T>,
     soft_eps: f64,
     rollout: Rollout,
-) {
+) -> usize {
     let mut rng = rand::rng();
+    let mut total_steps = 0usize;
     for _ in 0..episodes {
         let rollout_result = {
             let soft_policy =
                 FixedEpsilonGreedy::new(soft_eps, &*q_values, StrideActionSpace::static_space());
             rollout.rollout(env, &soft_policy, &mut rng)
         };
+        total_steps += rollout_result.res.len();
         if let Some(res) = rollout_result.res.last() {
             if !res.step_result.done {
                 continue;
@@ -44,6 +46,7 @@ pub fn off_policy_wis_optimizer<T: Float>(
             }
         }
     }
+    total_steps
 }
 
 pub fn on_policy_first_visit_mc_optimizer<T: Float>(
@@ -54,14 +57,16 @@ pub fn on_policy_first_visit_mc_optimizer<T: Float>(
     cs: &mut RaceStateTable<T>,
     eps: f64,
     rollout: Rollout,
-) {
+) -> usize {
     let mut rng = rand::rng();
+    let mut total_steps = 0usize;
     for _ in 0..episodes {
         let result = {
             let policy =
                 FixedEpsilonGreedy::new(eps, &*q_values, StrideActionSpace::static_space());
             rollout.rollout(env, &policy, &mut rng)
         };
+        total_steps += result.res.len();
 
         if let Some(k) = result.res.last() {
             if !k.step_result.done {
@@ -89,6 +94,7 @@ pub fn on_policy_first_visit_mc_optimizer<T: Float>(
             *q_curr += (ret - *q_curr) / *count;
         }
     }
+    total_steps
 }
 
 pub fn on_policy_mc_optimizer<T: Float>(
@@ -99,8 +105,9 @@ pub fn on_policy_mc_optimizer<T: Float>(
     _cs: &mut RaceStateTable<T>,
     eps: f64,
     rollout: Rollout,
-) {
+) -> usize {
     let mut rng = rand::rng();
+    let mut total_steps = 0usize;
     let mut rule = ConstAlphaUpdateRule {
         alpha: T::from_f64(0.1),
     };
@@ -110,6 +117,7 @@ pub fn on_policy_mc_optimizer<T: Float>(
                 FixedEpsilonGreedy::new(eps, &*q_values, StrideActionSpace::static_space());
             rollout.rollout(env, &policy, &mut rng)
         };
+        total_steps += rollout_result.res.len();
 
         if let Some(res) = rollout_result.res.last() {
             if !res.step_result.done {
@@ -132,6 +140,7 @@ pub fn on_policy_mc_optimizer<T: Float>(
             );
         }
     }
+    total_steps
 }
 
 pub fn on_policy_opt<T: Float>(
