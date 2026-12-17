@@ -10,7 +10,7 @@ use racetrack_core::stride_index::{StrideCursor, SweepExt};
 use racetrack_core::tabular_rl::Policy;
 use racetrack_core::tabular_rl::policy::GreedyPolicy;
 use racetrack_core::{
-    GridCell, Position, RaceCarEnv, RaceCarGrid, RaceStateTable, Rollout, RolloutResult,
+    Accel, GridCell, Position, RaceCarEnv, RaceCarGrid, RaceStateTable, Rollout, RolloutResult,
     new_race_table,
 };
 use serde::{Deserialize, Serialize};
@@ -68,12 +68,13 @@ pub struct TrainConfig {
     pub eval_count: usize,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct HeatmapSnapshot {
     pub width: usize,
     pub height: usize,
-    /// Row-major (`y * width + x`) `max_{vx, vy, a} Q(x, y, vx, vy, a)`; `NaN` for walls/unvisited.
-    pub values: Vec<f32>,
+    /// Row-major (`y * width + x`) pre-standardized color bins:
+    /// `0` = wall/unvisited, `1..=255` = `1 + round(254 * sigmoid((q - mean) / std))`.
+    pub bins: Vec<u8>,
     pub visited: usize,
     pub min: f32,
     pub max: f32,
@@ -81,15 +82,51 @@ pub struct HeatmapSnapshot {
     pub std: f32,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct EvalCheckpoint {
     pub iterations: usize,
     pub batch_done: usize,
     pub batch_total: usize,
     pub finish_rate: f32,
     pub mean_steps: f32,
-    pub sample_rollout: RolloutResult,
-    pub heatmap: HeatmapSnapshot,
+    pub rollout_finished: bool,
+    pub rollout_len: usize,
+    /// Packed stride-9 `i16` per step:
+    /// `[pre_x, pre_y, post_x, post_y, post_vx, post_vy, ax, ay, flags]`,
+    /// where `flags` bit 0 = `done`, bit 1 = `crashed`.
+    pub rollout_steps: Vec<i16>,
+    pub heatmap: Option<HeatmapSnapshot>,
+}
+
+fn accel_to_i16(a: Accel) -> i16 {
+    match a {
+        Accel::DEC => -1,
+        Accel::NONE => 0,
+        Accel::ACC => 1,
+    }
+}
+
+pub fn pack_rollout_steps(rollout: &RolloutResult) -> Vec<i16> {
+    let mut out = Vec::with_capacity(rollout.res.len() * 9);
+    for s in rollout.res.iter() {
+        let st = s.step_result;
+        let pre_speed = st.pre_state.vel.x.abs() + st.pre_state.vel.y.abs();
+        let post_speed = st.post_state.vel.x.abs() + st.post_state.vel.y.abs();
+        let crashed = !st.done && pre_speed > 0 && post_speed == 0;
+        let flags = (st.done as i16) | ((crashed as i16) << 1);
+        out.extend_from_slice(&[
+            st.pre_state.pos.x as i16,
+            st.pre_state.pos.y as i16,
+            st.post_state.pos.x as i16,
+            st.post_state.pos.y as i16,
+            st.post_state.vel.x as i16,
+            st.post_state.vel.y as i16,
+            accel_to_i16(st.action.x),
+            accel_to_i16(st.action.y),
+            flags,
+        ]);
+    }
+    out
 }
 
 /// Evaluates `q_table` deterministically with [`GreedyPolicy`] (zero RNG).
@@ -139,7 +176,7 @@ pub fn compute_q_heatmap(
         return HeatmapSnapshot {
             width: grid.width,
             height: grid.height,
-            values,
+            bins: vec![0u8; grid.width * grid.height],
             visited: 0,
             min: 0.0,
             max: 0.0,
@@ -212,10 +249,24 @@ pub fn compute_q_heatmap(
         (0.0, 0.0)
     };
 
+    let mut bins = vec![0u8; grid.width * grid.height];
+    if visited_count > 0 {
+        for (slot, &v) in bins.iter_mut().zip(values.iter()) {
+            if v.is_finite() {
+                let norm = if std > 1e-6 {
+                    1.0 / (1.0 + (-(v - mean) / std).exp())
+                } else {
+                    0.5
+                };
+                *slot = 1 + (norm.clamp(0.0, 1.0) * 254.0).round() as u8;
+            }
+        }
+    }
+
     HeatmapSnapshot {
         width: grid.width,
         height: grid.height,
-        values,
+        bins,
         visited: visited_count,
         min: min_v,
         max: max_v,
@@ -279,6 +330,9 @@ impl TrainerState {
         let step = config.episodes_per_eval.max(1);
         let eval_count = config.eval_count.max(1);
 
+        let total_evals = config.episodes.div_ceil(step);
+        let heatmap_every = total_evals.div_ceil(20).max(1);
+        let mut eval_idx = 0usize;
         let mut done = 0usize;
         while done < config.episodes {
             let chunk = step.min(config.episodes - done);
@@ -339,19 +393,32 @@ impl TrainerState {
                 }
             }
 
-            let heatmap = compute_q_heatmap(
-                &self.q_table,
-                &self.cumulative_weights,
-                &self.grid,
-                self.base_q,
-            );
+            eval_idx += 1;
+            let best = best_rollout.expect("eval_count >= 1");
+            let rollout_finished = best.res.last().is_some_and(|s| s.step_result.done);
+            let rollout_len = best.res.len();
+            let rollout_steps = pack_rollout_steps(&best);
+
+            let want_heatmap =
+                eval_idx == 1 || done >= config.episodes || eval_idx.is_multiple_of(heatmap_every);
+            let heatmap = want_heatmap.then(|| {
+                compute_q_heatmap(
+                    &self.q_table,
+                    &self.cumulative_weights,
+                    &self.grid,
+                    self.base_q,
+                )
+            });
+
             on_checkpoint(EvalCheckpoint {
                 iterations: self.total_episodes,
                 batch_done: done,
                 batch_total: config.episodes,
                 finish_rate: finished as f32 / eval_count as f32,
                 mean_steps: total_steps as f32 / eval_count as f32,
-                sample_rollout: best_rollout.expect("eval_count >= 1"),
+                rollout_finished,
+                rollout_len,
+                rollout_steps,
                 heatmap,
             });
         }
@@ -405,6 +472,61 @@ mod wasm_api {
         }
     }
 
+    fn set_prop(obj: &js_sys::Object, key: &str, val: &JsValue) {
+        let _ = js_sys::Reflect::set(obj, &JsValue::from_str(key), val);
+    }
+
+    fn heatmap_to_js(h: &HeatmapSnapshot) -> JsValue {
+        let obj = js_sys::Object::new();
+        set_prop(&obj, "width", &JsValue::from_f64(h.width as f64));
+        set_prop(&obj, "height", &JsValue::from_f64(h.height as f64));
+        set_prop(&obj, "bins", &js_sys::Uint8Array::from(h.bins.as_slice()));
+        set_prop(&obj, "visited", &JsValue::from_f64(h.visited as f64));
+        set_prop(&obj, "min", &JsValue::from_f64(h.min as f64));
+        set_prop(&obj, "max", &JsValue::from_f64(h.max as f64));
+        set_prop(&obj, "mean", &JsValue::from_f64(h.mean as f64));
+        set_prop(&obj, "std", &JsValue::from_f64(h.std as f64));
+        obj.into()
+    }
+
+    fn checkpoint_to_js(cp: &EvalCheckpoint) -> JsValue {
+        let obj = js_sys::Object::new();
+        set_prop(&obj, "iterations", &JsValue::from_f64(cp.iterations as f64));
+        set_prop(&obj, "batch_done", &JsValue::from_f64(cp.batch_done as f64));
+        set_prop(
+            &obj,
+            "batch_total",
+            &JsValue::from_f64(cp.batch_total as f64),
+        );
+        set_prop(
+            &obj,
+            "finish_rate",
+            &JsValue::from_f64(cp.finish_rate as f64),
+        );
+        set_prop(&obj, "mean_steps", &JsValue::from_f64(cp.mean_steps as f64));
+        set_prop(
+            &obj,
+            "rollout_finished",
+            &JsValue::from_bool(cp.rollout_finished),
+        );
+        set_prop(
+            &obj,
+            "rollout_len",
+            &JsValue::from_f64(cp.rollout_len as f64),
+        );
+        set_prop(
+            &obj,
+            "steps",
+            &js_sys::Int16Array::from(cp.rollout_steps.as_slice()),
+        );
+        let hm = match &cp.heatmap {
+            Some(h) => heatmap_to_js(h),
+            None => JsValue::NULL,
+        };
+        set_prop(&obj, "heatmap", &hm);
+        obj.into()
+    }
+
     #[wasm_bindgen]
     pub struct TrainerHandle {
         inner: TrainerState,
@@ -427,7 +549,7 @@ mod wasm_api {
             let rollouts: Vec<RolloutResult> = serde_wasm_bindgen::from_value(rollouts)
                 .map_err(|e| JsValue::from_str(&e.to_string()))?;
             let heatmap = self.inner.seed_demonstrations(rollouts);
-            serde_wasm_bindgen::to_value(&heatmap).map_err(|e| JsValue::from_str(&e.to_string()))
+            Ok(heatmap_to_js(&heatmap))
         }
 
         pub fn train(
@@ -438,9 +560,8 @@ mod wasm_api {
             let config: TrainConfig = serde_wasm_bindgen::from_value(config)
                 .map_err(|e| JsValue::from_str(&e.to_string()))?;
             self.inner.train(&config, |checkpoint| {
-                if let Ok(val) = serde_wasm_bindgen::to_value(&checkpoint) {
-                    let _ = on_progress.call1(&JsValue::NULL, &val);
-                }
+                let val = checkpoint_to_js(&checkpoint);
+                let _ = on_progress.call1(&JsValue::NULL, &val);
             });
             Ok(())
         }
@@ -472,7 +593,9 @@ mod tests {
                 },
                 |cp| {
                     checkpoints += 1;
-                    assert_eq!(cp.heatmap.values.len(), 9 * 9);
+                    let hm = cp.heatmap.as_ref().expect("first & last eval emit heatmap");
+                    assert_eq!(hm.bins.len(), 9 * 9);
+                    assert_eq!(cp.rollout_steps.len(), cp.rollout_len * 9);
                     assert!((0.0..=1.0).contains(&cp.finish_rate));
                 },
             );

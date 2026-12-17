@@ -26,7 +26,8 @@ self.onmessage = async (event) => {
     } else if (msg.type === "seed") {
       if (!trainer) await ensureInit("large");
       const heatmap = trainer.seed_demonstrations(msg.rollouts);
-      self.postMessage({ type: "seeded", heatmap });
+      const transfer = heatmap && heatmap.bins ? [heatmap.bins.buffer] : [];
+      self.postMessage({ type: "seeded", heatmap }, transfer);
     } else if (msg.type === "train") {
       if (!trainer) await ensureInit("large");
       const startedAt = performance.now();
@@ -40,11 +41,19 @@ self.onmessage = async (event) => {
         lastTime = now;
         lastBatchDone = checkpoint.batch_done;
 
-        self.postMessage({
-          type: "progress",
-          checkpoint,
-          epsPerSec,
-        });
+        const transfer = [checkpoint.steps.buffer];
+        if (checkpoint.heatmap && checkpoint.heatmap.bins) {
+          transfer.push(checkpoint.heatmap.bins.buffer);
+        }
+
+        self.postMessage(
+          {
+            type: "progress",
+            checkpoint,
+            epsPerSec,
+          },
+          transfer
+        );
       });
 
       self.postMessage({ type: "finished" });

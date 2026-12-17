@@ -1,4 +1,4 @@
-use rand::{Rng, RngExt, seq::IteratorRandom};
+use rand::{Rng, RngExt};
 
 use crate::core::{
     ActionSpace, Decision, DiscreteDecision, ProbabilityDecision, StochasticPolicy,
@@ -87,10 +87,10 @@ where
         let action_space_size = self.action_space.action_count(observation);
 
         let (chosen_action, is_greedy) = if explore {
+            let idx = rng.random_range(0..action_space_size);
             let chosen = self
                 .action_space
-                .actions(observation)
-                .choose(rng)
+                .nth_action(observation, idx)
                 .expect("At least one valid action should exist per state.");
             let is_greedy = chosen == greedy_action;
             (chosen, is_greedy)

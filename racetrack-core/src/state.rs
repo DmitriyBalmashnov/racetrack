@@ -46,8 +46,8 @@ impl CarStateKeySpec {
         Self {
             x: DynBoundedI32Spec::new(0, width as i32 - 1),
             y: DynBoundedI32Spec::new(0, height as i32 - 1),
-            vx: DynBoundedI32Spec::new(-max_vel, max_vel),
-            vy: DynBoundedI32Spec::new(-max_vel, max_vel),
+            vx: DynBoundedI32Spec::new(0, max_vel),
+            vy: DynBoundedI32Spec::new(0, max_vel),
         }
     }
 }

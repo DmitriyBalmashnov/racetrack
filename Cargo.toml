@@ -5,3 +5,7 @@ members = [
     "racetrack-core",
     "racetrack-js",
 ]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

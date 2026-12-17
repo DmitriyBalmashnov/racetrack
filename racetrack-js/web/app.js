@@ -125,14 +125,14 @@ function syncBudgetConstraints() {
   budgetLockBtn.classList.toggle("unlocked", state.budgetUnlocked);
 
   if (state.budgetUnlocked && mapData) {
-    // Q-table + cumulative weights: 2 * width * height * 7 * 7 * 9 * 4 bytes (f32)
+    // Q-table + cumulative weights: 2 * width * height * 4 * 4 * 9 * 4 bytes (f32)
     const cells = mapData.width * mapData.height;
-    const qTableBytes = 2 * cells * 7 * 7 * 9 * 4;
+    const qTableBytes = 2 * cells * 4 * 4 * 9 * 4;
     const evalEvery = Math.max(1, parseInt(evalEverySlider.value, 10));
     const plannedNew = Math.ceil(episodes / evalEvery);
     const totalCkpts = state.checkpoints.length + plannedNew;
-    // Per checkpoint in JS: heatmap numbers (~8B each) + ~60 step objects (~24KB)
-    const bytesPerCkpt = cells * 8 + 24 * 1024;
+    // Per checkpoint: packed Int16Array rollout (~1.1KB) + shared Uint8Array heatmap every ~N evals (~1.7KB)
+    const bytesPerCkpt = 1100 + Math.ceil(cells / 10);
     const historyBytes = totalCkpts * bytesPerCkpt;
     const totalBytes = qTableBytes + historyBytes;
 
@@ -166,6 +166,10 @@ function accelToInt(a) {
   return a === "ACC" ? 1 : a === "DEC" ? -1 : 0;
 }
 
+function intToAccel(v) {
+  return v > 0 ? "ACC" : v < 0 ? "DEC" : "NONE";
+}
+
 function heatColor(t) {
   // Smooth navy -> teal -> amber ramp
   const clamped = Math.max(0, Math.min(1, t));
@@ -183,6 +187,11 @@ function heatColor(t) {
   }
   return `rgba(${r}, ${g}, ${b}, 0.62)`;
 }
+
+// Precomputed 256-entry color LUT (0 = unvisited/empty, 1..255 = standardized ramp)
+const HEAT_LUT = Array.from({ length: 256 }, (_, i) =>
+  i === 0 ? null : heatColor((i - 1) / 254)
+);
 
 // --- Canvas Rendering ---
 function resizeCanvas() {
@@ -215,15 +224,17 @@ function cellToCanvas(x, y, cell) {
 function currentRenderData() {
   if (state.mode === "ai" && state.checkpoints.length > 0) {
     const cp = state.checkpoints[state.genIdx];
-    const steps = cp.sample_rollout.res;
-    if (steps.length > 0) {
-      const idx = Math.min(state.frameIdx, steps.length - 1);
-      const step = steps[idx].step_result;
-      const trail = steps.slice(0, idx + 1).map((s) => s.step_result);
+    const len = cp.rollout_len;
+    if (len > 0) {
+      const idx = Math.min(state.frameIdx, len - 1);
+      const base = idx * 9;
+      const s = cp.steps;
       return {
-        car: step.post_state,
-        action: step.action,
-        trail,
+        car: { pos: [s[base + 2], s[base + 3]], vel: [s[base + 4], s[base + 5]] },
+        action: { x: intToAccel(s[base + 6]), y: intToAccel(s[base + 7]) },
+        packedTrail: s,
+        packedTrailLen: idx + 1,
+        trail: null,
         heatmap: cp.heatmap,
       };
     }
@@ -231,6 +242,8 @@ function currentRenderData() {
   return {
     car: state.car,
     action: state.bufferedAction,
+    packedTrail: null,
+    packedTrailLen: 0,
     trail: state.playerTrail,
     heatmap: state.heatmap,
   };
@@ -240,12 +253,13 @@ function render() {
   if (!mapData) return;
   const cssW = parseFloat(canvas.style.width) || canvas.width;
   const cell = cssW / mapData.width;
-  const { car, action, trail, heatmap } = currentRenderData();
+  const { car, action, packedTrail, packedTrailLen, trail, heatmap } = currentRenderData();
 
   ctx.clearRect(0, 0, cssW, cell * mapData.height);
 
-  // 1. Track cells + optional Q-value heatmap (standardized z-score scaling)
+  // 1. Track cells + optional Q-value heatmap (pre-standardized Uint8Array bins + LUT)
   const hasHeat = state.showHeatmap && heatmap && heatmap.visited > 0;
+  const bins = hasHeat ? heatmap.bins : null;
 
   for (let y = 0; y < mapData.height; y++) {
     for (let x = 0; x < mapData.width; x++) {
@@ -265,14 +279,10 @@ function render() {
       }
       ctx.fillRect(cx, cy, cell - 0.6, cell - 0.6);
 
-      if (hasHeat && code !== 1) {
-        const qv = heatmap.values[idx];
-        if (Number.isFinite(qv)) {
-          const norm =
-            heatmap.std > 1e-6
-              ? 1 / (1 + Math.exp(-(qv - heatmap.mean) / heatmap.std))
-              : 0.5;
-          ctx.fillStyle = heatColor(norm);
+      if (bins && code !== 1) {
+        const bin = bins[idx];
+        if (bin !== 0) {
+          ctx.fillStyle = HEAT_LUT[bin];
           ctx.fillRect(cx, cy, cell - 0.6, cell - 0.6);
         }
       }
@@ -280,7 +290,26 @@ function render() {
   }
 
   // 2. Trajectory trail (fading alpha + centerline)
-  if (trail.length > 0) {
+  if (packedTrail && packedTrailLen > 0) {
+    const n = packedTrailLen;
+    ctx.lineWidth = Math.max(1.5, cell * 0.18);
+    ctx.lineCap = "round";
+    for (let i = 0; i < n; i++) {
+      const b = i * 9;
+      const alpha = 0.2 + 0.75 * ((i + 1) / n);
+      const p0 = cellToCanvas(packedTrail[b], packedTrail[b + 1], cell);
+      const p1 = cellToCanvas(packedTrail[b + 2], packedTrail[b + 3], cell);
+      const crashed = (packedTrail[b + 8] & 2) !== 0;
+
+      ctx.strokeStyle = crashed
+        ? `rgba(248, 113, 113, ${alpha})`
+        : `rgba(56, 189, 248, ${alpha})`;
+      ctx.beginPath();
+      ctx.moveTo(p0.cx + cell * 0.5, p0.cy + cell * 0.5);
+      ctx.lineTo(p1.cx + cell * 0.5, p1.cy + cell * 0.5);
+      ctx.stroke();
+    }
+  } else if (trail && trail.length > 0) {
     const n = trail.length;
     ctx.lineWidth = Math.max(1.5, cell * 0.18);
     ctx.lineCap = "round";
@@ -422,13 +451,13 @@ function syncPlaybackUi() {
   genVal.textContent = `${state.genIdx + 1} / ${count}`;
 
   const cp = state.checkpoints[state.genIdx];
-  const len = cp.sample_rollout.res.length;
+  const len = cp.rollout_len;
   state.frameIdx = Math.min(state.frameIdx, Math.max(0, len - 1));
   frameSlider.max = String(Math.max(0, len - 1));
   frameSlider.value = String(state.frameIdx);
   frameVal.textContent = `${state.frameIdx + 1} / ${len}`;
 
-  const finished = len > 0 && cp.sample_rollout.res[len - 1].step_result.done;
+  const finished = len > 0 && cp.rollout_finished;
   if (finished) {
     rolloutBadge.textContent = `✓ Finished (${len} steps)`;
     rolloutBadge.className = "badge badge-ok";
@@ -481,10 +510,10 @@ function readBufferedAction() {
 function tick(now) {
   if (state.mode === "ai") {
     if (state.playing && state.checkpoints.length > 0) {
-      const steps = state.checkpoints[state.genIdx].sample_rollout.res;
-      if (steps.length > 0) {
+      const len = state.checkpoints[state.genIdx].rollout_len;
+      if (len > 0) {
         state.frameIdx += 1;
-        if (state.frameIdx >= steps.length) {
+        if (state.frameIdx >= len) {
           state.frameIdx = 0;
         }
         syncPlaybackUi();
@@ -570,14 +599,18 @@ function setupWorker() {
     const msg = e.data;
     if (msg.type === "progress") {
       const cp = msg.checkpoint;
+      if (cp.heatmap) {
+        state.heatmap = cp.heatmap;
+      } else {
+        cp.heatmap = state.heatmap;
+      }
       state.checkpoints.push(cp);
       decimateCheckpointsIfNeeded();
-      state.heatmap = cp.heatmap;
       syncBudgetConstraints();
       // Follow latest generation automatically while training
       if (state.isTraining) {
         state.genIdx = state.checkpoints.length - 1;
-        state.frameIdx = Math.max(0, cp.sample_rollout.res.length - 1);
+        state.frameIdx = Math.max(0, cp.rollout_len - 1);
       }
 
       const pct = Math.min(100, (cp.batch_done / Math.max(1, cp.batch_total)) * 100);
@@ -708,7 +741,7 @@ prevFrameBtn.addEventListener("click", () => {
 nextFrameBtn.addEventListener("click", () => {
   if (state.checkpoints.length === 0) return;
   state.playing = false;
-  const maxF = Math.max(0, state.checkpoints[state.genIdx].sample_rollout.res.length - 1);
+  const maxF = Math.max(0, state.checkpoints[state.genIdx].rollout_len - 1);
   state.frameIdx = Math.min(maxF, state.frameIdx + 1);
   syncPlaybackUi();
   render();

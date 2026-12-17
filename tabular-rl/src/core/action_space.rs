@@ -10,6 +10,12 @@ pub trait ActionSpace<O, A>: Send + Sync {
     fn action_count(&self, observation: &O) -> usize {
         self.actions(observation).count()
     }
+
+    /// Returns the `index`-th valid action for `observation`, if in bounds.
+    #[inline]
+    fn nth_action(&self, observation: &O, index: usize) -> Option<A> {
+        self.actions(observation).nth(index)
+    }
 }
 
 /// Default [`ActionSpace`] backed by any [`DynStrideIndex`] (or [`StrideIndex`]) action type.
@@ -56,5 +62,10 @@ where
     #[inline(always)]
     fn action_count(&self, _observation: &O) -> usize {
         A::cardinality(&self.spec)
+    }
+
+    #[inline(always)]
+    fn nth_action(&self, _observation: &O, index: usize) -> Option<A> {
+        A::try_from_index_with(index, &self.spec).ok()
     }
 }
