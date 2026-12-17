@@ -115,7 +115,7 @@ function syncBudgetConstraints() {
     evalEverySlider.max = String(Math.max(1000, minSafeEval * 5));
   } else {
     evalEverySlider.min = "1";
-    evalEverySlider.max = "1000";
+    evalEverySlider.max = String(Math.max(1000, minSafeEval * 5));
   }
   evalEveryVal.textContent = parseInt(evalEverySlider.value, 10).toLocaleString();
 
